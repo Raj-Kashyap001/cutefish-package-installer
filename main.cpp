@@ -507,6 +507,7 @@ int main(int argc, char** argv)
     root->addChild(std::unique_ptr<cu::Label>(statusLabel));
 
     auto removeSourceCheck = new cu::CheckBox("Remove source after install");
+    removeSourceCheck->setChecked(true);
     cu::LayoutHints rsh; rsh.horizontalAlignment = cu::Alignment::Center;
     removeSourceCheck->setLayoutHints(rsh);
     root->addChild(std::unique_ptr<cu::CheckBox>(removeSourceCheck));
