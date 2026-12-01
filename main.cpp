@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <regex>
 #include <string>
 #include <vector>
 
@@ -110,6 +111,7 @@ static std::string extractDebIcon(const std::string& debPath) {
 
 struct AppImageInfo {
     std::string name;
+    std::string version;
     std::string iconPath;
 };
 
@@ -135,6 +137,7 @@ static AppImageInfo extractAppImage(const std::string& appImagePath) {
         std::string line;
         while (std::getline(f, line)) {
             if (line.rfind("Name=", 0) == 0 && info.name.empty()) info.name = trim(line.substr(5));
+            if (line.rfind("X-AppImage-Version=", 0) == 0 && info.version.empty()) info.version = trim(line.substr(19));
             if (line.rfind("Icon=", 0) == 0 && info.iconPath.empty()) {
                 std::string iconVal = trim(line.substr(5));
                 if (fs::path(iconVal).is_absolute() && fs::exists(iconVal)) info.iconPath = iconVal;
@@ -183,6 +186,13 @@ static AppImageInfo extractAppImage(const std::string& appImagePath) {
         // default icon
         info.iconPath = "/usr/share/icons/Adwaita/scalable/mimetypes/application-x-executable.svg";
     }
+    if (info.version.empty()) {
+        std::string stem = fs::path(appImagePath).stem().string();
+        std::regex re(R"((\d+\.\d+(?:\.\d+)?))");
+        std::smatch m;
+        if (std::regex_search(stem, m, re)) info.version = m.str(1);
+    }
+    if (info.version.empty()) info.version = "AppImage";
     return info;
 }
 
@@ -676,7 +686,7 @@ int main(int argc, char** argv)
         packageType = "appimage";
         auto info = extractAppImage(path);
         packageName = info.name.empty() ? fs::path(path).stem().string() : info.name;
-        packageVersion = "AppImage";
+        packageVersion = info.version.empty() ? "AppImage" : info.version;
         packageIcon = info.iconPath;
         if (packageIcon.empty()) packageIcon = "/usr/share/icons/Adwaita/scalable/mimetypes/application-x-executable.svg";
         if (!packageIcon.empty()) iconView->setSource(packageIcon);
