@@ -14,6 +14,7 @@
 #include <cutefish-toolkit/ui/layout.h>
 #include <cutefish-toolkit/ui/label.h>
 #include <cutefish-toolkit/ui/button.h>
+#include <cutefish-toolkit/ui/check_box.h>
 #include <cutefish-toolkit/ui/progress_bar.h>
 #include <cutefish-toolkit/ui/file_chooser.h>
 #include <cutefish-toolkit/ui/text_area.h>
@@ -189,9 +190,10 @@ static void cliHelp() {
     std::cout << "Usage: cutefish-package-installer [command] [args]\n";
     std::cout << "Commands:\n";
     std::cout << "  <file>                    Open GUI installer for a .deb or .AppImage\n";
-    std::cout << "  install-appimage <file>   Install an AppImage to ~/.local/bin\n";
+    std::cout << "  install-appimage <file> [--remove-source]   Install an AppImage\n";
     std::cout << "  list-appimages            List installed AppImages\n";
     std::cout << "  remove-appimage <name>    Remove an installed AppImage\n";
+    std::cout << "  update-appimages          Update installed AppImages via zsync\n";
     std::cout << "  --help, -h                Show this help\n";
 }
 
@@ -273,7 +275,7 @@ static void removeAppImage(const std::string& name) {
     }
 }
 
-static void installAppImageCLI(const std::string& path) {
+static void installAppImageCLI(const std::string& path, bool removeSource = false) {
     if (!fs::exists(path)) { std::cerr << "File not found: " << path << "\n"; return; }
     fs::permissions(path, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec, fs::perm_options::add);
     auto info = extractAppImage(path);
@@ -310,7 +312,124 @@ static void installAppImageCLI(const std::string& path) {
     ofs << "Terminal=false\n";
     ofs << "Categories=Utility;\n";
     ofs.close();
+    if (removeSource) { std::error_code ec; fs::remove(path, ec); }
     std::cout << "Installed " << name << " to " << dest << "\n";
+}
+
+static std::string runCmd(const std::string& cmd) {
+    std::string out;
+    if (FILE* fp = popen(cmd.c_str(), "r")) {
+        char buf[4096];
+        while (fgets(buf, sizeof(buf), fp)) out += buf;
+        pclose(fp);
+    }
+    return out;
+}
+
+static std::string sha256File(const std::string& path) {
+    std::string out = runCmd("sha256sum " + shellQuote(path) + " 2>/dev/null | awk '{print $1}'");
+    return trim(out);
+}
+
+static void updateAppImages() {
+    const char* home = std::getenv("HOME");
+    std::string h = home ? home : "/tmp";
+    fs::path appDir = fs::path(h) / ".local/share/applications";
+    if (!fs::exists(appDir)) { std::cout << "No AppImages installed." << std::endl; return; }
+    bool any = false;
+    for (auto& e : fs::directory_iterator(appDir)) {
+        if (!e.is_regular_file() || e.path().extension() != ".desktop") continue;
+        std::ifstream f(e.path());
+        std::string line, name, exec, icon;
+        while (std::getline(f, line)) {
+            if (line.rfind("Name=", 0) == 0) name = trim(line.substr(5));
+            if (line.rfind("Exec=", 0) == 0) exec = trim(line.substr(5));
+            if (line.rfind("Icon=", 0) == 0) icon = trim(line.substr(5));
+        }
+        if (name.empty()) name = e.path().stem().string();
+        std::string lower = exec;
+        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        if (lower.find(".appimage") == std::string::npos) continue;
+        if (!fs::exists(exec)) { std::cout << name << ": binary missing, skipping." << std::endl; continue; }
+        any = true;
+
+        // get update info
+        std::string info = trim(runCmd(shellQuote(exec) + " --appimage-updateinformation 2>/dev/null"));
+        if (info.empty() || info.find("gh-releases-zsync|") != 0) {
+            std::cout << name << ": no zsync update info." << std::endl;
+            continue;
+        }
+        // parse
+        std::vector<std::string> parts;
+        std::string cur;
+        for (char c : info) {
+            if (c == '|') { parts.push_back(cur); cur.clear(); }
+            else cur += c;
+        }
+        if (!cur.empty()) parts.push_back(cur);
+        if (parts.size() < 5) { std::cout << name << ": invalid update info." << std::endl; continue; }
+        std::string owner = parts[1];
+        std::string repo = parts[2];
+        std::string pattern = parts[4];
+
+        // find matching zsync asset via GitHub API
+        std::string pyCmd = "curl -sL \"https://api.github.com/repos/" + owner + "/" + repo + "/releases/latest\" | python3 -c \""
+            "import sys,json,fnmatch; d=json.load(sys.stdin); assets=d.get('assets',[]); pat='" + pattern + "'; "
+            "zs=[a['browser_download_url'] for a in assets if fnmatch.fnmatch(a['name'], pat)]; "
+            "print(zs[0] if zs else '')\"";
+        std::string zsyncUrl = trim(runCmd(pyCmd));
+        if (zsyncUrl.empty()) { std::cout << name << ": no matching zsync asset." << std::endl; continue; }
+
+        // download zsync control file
+        fs::path tmpDir = fs::temp_directory_path() / "appimage-update";
+        fs::remove_all(tmpDir);
+        fs::create_directories(tmpDir);
+        fs::path controlPath = tmpDir / "control.zsync";
+        runCmd("curl -sL " + shellQuote(zsyncUrl) + " -o " + shellQuote(controlPath.string()));
+
+        // parse target filename from control
+        std::string filename;
+        std::ifstream cf(controlPath);
+        std::string cline;
+        while (std::getline(cf, cline)) {
+            if (cline.rfind("Filename:", 0) == 0) { filename = trim(cline.substr(9)); break; }
+        }
+        if (filename.empty()) { std::cout << name << ": could not parse target filename." << std::endl; continue; }
+
+        fs::path binDir = fs::path(exec).parent_path();
+        fs::path newBinary = binDir / filename;
+        std::string oldHash = sha256File(exec);
+
+        // run zsync
+        std::string zcmd = "zsync -q -k " + shellQuote(controlPath.string()) + " -i " + shellQuote(exec) + " -o " + shellQuote(newBinary.string()) + " " + shellQuote(controlPath.string());
+        runCmd(zcmd);
+        if (!fs::exists(newBinary)) { std::cout << name << ": update failed." << std::endl; continue; }
+        fs::permissions(newBinary, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec, fs::perm_options::add);
+        std::string newHash = sha256File(newBinary.string());
+        if (newHash == oldHash) {
+            std::cout << name << ": already up to date." << std::endl;
+            if (newBinary != exec) fs::remove(newBinary);
+            continue;
+        }
+        // replace old binary if needed
+        if (newBinary != exec) {
+            if (fs::exists(exec)) fs::remove(exec);
+        }
+        // update desktop entry Exec
+        std::ifstream in(e.path());
+        std::vector<std::string> lines;
+        std::string l;
+        while (std::getline(in, l)) {
+            if (l.rfind("Exec=", 0) == 0) l = "Exec=" + newBinary.string();
+            lines.push_back(l);
+        }
+        in.close();
+        std::ofstream out(e.path(), std::ios::trunc);
+        for (auto& ln : lines) out << ln << "\n";
+        out.close();
+        std::cout << name << ": updated to " << filename << std::endl;
+    }
+    if (!any) std::cout << "No AppImages installed." << std::endl;
 }
 
 int main(int argc, char** argv)
@@ -323,9 +442,13 @@ int main(int argc, char** argv)
         if (argc < 3) { cliHelp(); return 1; }
         removeAppImage(argv[2]); return 0;
     }
+    if (first == "update-appimages") {
+        updateAppImages(); return 0;
+    }
     if (first == "install-appimage") {
         if (argc < 3) { cliHelp(); return 1; }
-        installAppImageCLI(argv[2]); return 0;
+        bool removeSource = (argc >= 4 && std::string(argv[3]) == "--remove-source");
+        installAppImageCLI(argv[2], removeSource); return 0;
     }
     // unknown command or file path: if file exists, continue to GUI; else help
     if (!fs::exists(first)) { cliHelp(); return 1; }
@@ -382,6 +505,11 @@ int main(int argc, char** argv)
     cu::LayoutHints sh; sh.horizontalAlignment = cu::Alignment::Center;
     statusLabel->setLayoutHints(sh);
     root->addChild(std::unique_ptr<cu::Label>(statusLabel));
+
+    auto removeSourceCheck = new cu::CheckBox("Remove source after install");
+    cu::LayoutHints rsh; rsh.horizontalAlignment = cu::Alignment::Center;
+    removeSourceCheck->setLayoutHints(rsh);
+    root->addChild(std::unique_ptr<cu::CheckBox>(removeSourceCheck));
 
     auto progress = new cu::ProgressBar();
     progress->setIndeterminate(false);
@@ -553,10 +681,23 @@ int main(int argc, char** argv)
         if (!packageIcon.empty()) iconView->setSource(packageIcon);
         nameLabel->setText(packageName);
         versionLabel->setText(packageVersion);
-        // if already installed in ~/.local/bin, offer reinstall
+        // if already installed (by app name), offer reinstall
         std::string home = getenv("HOME") ? getenv("HOME") : "/tmp";
         fs::path dest = fs::path(home) / ".local/bin" / fs::path(path).filename();
-        if (fs::exists(dest)) installBtn->setText("Reinstall");
+        bool already = fs::exists(dest);
+        if (!already) {
+            fs::path appDir = fs::path(home) / ".local/share/applications";
+            if (fs::exists(appDir)) {
+                for (auto& e : fs::directory_iterator(appDir)) {
+                    if (!e.is_regular_file() || e.path().extension() != ".desktop") continue;
+                    std::ifstream f(e.path());
+                    std::string line, dname;
+                    while (std::getline(f, line)) if (line.rfind("Name=",0)==0) dname = trim(line.substr(5));
+                    if (dname == packageName) { already = true; break; }
+                }
+            }
+        }
+        if (already) installBtn->setText("Reinstall");
         else installBtn->setText("Install");
         statusLabel->setText("Ready to install");
         installBtn->setEnabled(true);
@@ -776,6 +917,7 @@ int main(int argc, char** argv)
                     cancelBtn->setVisible(false);
                     logsBtn->setVisible(false);
                     doneBtn->setVisible(true);
+                    if (removeSourceCheck->isChecked()) { std::error_code ec; fs::remove(packagePath, ec); }
                 }
                 cancelBtn->setEnabled(true);
                 process.reset();
@@ -832,6 +974,7 @@ int main(int argc, char** argv)
                 cancelBtn->setVisible(false);
                 logsBtn->setVisible(false);
                 doneBtn->setVisible(true);
+                if (removeSourceCheck->isChecked()) { std::error_code ec; fs::remove(packagePath, ec); }
             } catch (const std::exception& e) {
                 statusLabel->setText("Installation failed");
                 appendLog(e.what());
