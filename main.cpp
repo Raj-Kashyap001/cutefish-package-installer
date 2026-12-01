@@ -659,7 +659,7 @@ int main(int argc, char** argv)
             }
             installBtn->setText(btnText);
             if (installedVersion.empty()) statusLabel->setText("Ready to install");
-            else if (btnText == "Reinstall") statusLabel->setText("Already installed");
+            else if (btnText == "Reinstall") statusLabel->setText("This app is already installed");
             else if (btnText == "Update") statusLabel->setText("Update available");
             else statusLabel->setText("Ready to install");
 
@@ -699,7 +699,8 @@ int main(int argc, char** argv)
         }
         if (already) installBtn->setText("Reinstall");
         else installBtn->setText("Install");
-        statusLabel->setText("Ready to install");
+        if (already) statusLabel->setText("This app is already installed");
+        else statusLabel->setText("Ready to install");
         installBtn->setEnabled(true);
     };
 
