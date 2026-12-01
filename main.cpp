@@ -1022,9 +1022,8 @@ int main(int argc, char** argv)
     }
     if (packagePath.empty()) {
         installBtn->setText("Choose");
-    } else {
-        installBtn->setText("Install");
     }
+    // keep Reinstall/Update/Install text set by loadPackage
 
     window->show();
     return app.run();
